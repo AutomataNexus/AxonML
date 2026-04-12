@@ -24,16 +24,14 @@ use std::time::Instant;
 
 use axonml_core::Device;
 use axonml_llm::{LLaMAConfig, LLaMAForCausalLM};
-use axonml_nn::loss::CrossEntropyLoss;
 use axonml_nn::Module;
 use axonml_optim::{Adam, Optimizer};
 use axonml_serialize::{save_checkpoint, save_model, Checkpoint, StateDict, TrainingState};
 use axonml_tensor::Tensor;
-use axonml_autograd::Variable;
 
 use llm_training::{
-    find_checkpoint, format_count, load_model_from_checkpoint, read_corpus, CharTokenizer,
-    ResumeMode, TextDataset,
+    find_checkpoint, format_count, load_model_from_checkpoint, read_corpus, shifted_cross_entropy,
+    CharTokenizer, ResumeMode, TextDataset,
 };
 
 // =============================================================================
@@ -165,58 +163,6 @@ Options:
   --resume MODE        Resume: none|latest|best|<path> (default: latest)
   --fresh              Equivalent to --resume none
   --help, -h           Show help"#);
-}
-
-// =============================================================================
-// Shifted cross-entropy loss for causal LM
-// =============================================================================
-//
-// LLaMAForCausalLM exposes `forward_ids` but no `forward_with_loss`, so we
-// replicate the shift-then-CE pattern GPT-2 uses internally (see
-// axonml-llm/src/gpt2.rs `forward_with_loss`). The loss is computed on CPU or
-// GPU depending on where the logits live — `CrossEntropyLoss::compute` has a
-// fused GPU fast path and a CPU fallback.
-
-fn shifted_cross_entropy(
-    logits: &Variable,
-    labels: &Tensor<u32>,
-) -> Variable {
-    let logits_data = logits.data();
-    let shape = logits_data.shape();
-    let batch_size = shape[0];
-    let seq_len = shape[1];
-    let vocab_size = shape[2];
-
-    if seq_len <= 1 {
-        // Degenerate case — return zero loss on the same device as the logits.
-        let zero = Tensor::from_vec(vec![0.0f32], &[1]).unwrap();
-        return Variable::new(zero, false);
-    }
-
-    // Shift logits: drop the last position → predict positions 1..S from 0..S-1
-    let shift_logits = logits.narrow(1, 0, seq_len - 1);
-    let n = batch_size * (seq_len - 1);
-    let logits_flat = shift_logits.reshape(&[n, vocab_size]);
-
-    // Shift labels: drop position 0, keep positions 1..S, flatten to [N].
-    let labels_vec = labels.to_vec();
-    let mut shift_labels = Vec::with_capacity(n);
-    for b in 0..batch_size {
-        for s in 1..seq_len {
-            // Clamp any out-of-range labels to 0 defensively (matches gpt2.rs).
-            let l = labels_vec[b * seq_len + s] as usize;
-            shift_labels.push(if l < vocab_size { l as f32 } else { 0.0 });
-        }
-    }
-    let mut target_tensor = Tensor::from_vec(shift_labels, &[n]).unwrap();
-    // Move targets to the logits' device so the GPU fast path triggers.
-    let logits_device = logits_data.device();
-    if logits_device.is_gpu() {
-        target_tensor = target_tensor.to_device(logits_device).unwrap();
-    }
-    let target_var = Variable::new(target_tensor, false);
-
-    CrossEntropyLoss::new().compute(&logits_flat, &target_var)
 }
 
 // =============================================================================
